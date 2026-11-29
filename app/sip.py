@@ -131,7 +131,6 @@ class SipMessage:
             return None
         pieces = value.split()
         return pieces[1] if len(pieces) > 1 else None
-
     @property
     def from_tag(self) -> str | None:
         return _tag_of(self.get("From"))

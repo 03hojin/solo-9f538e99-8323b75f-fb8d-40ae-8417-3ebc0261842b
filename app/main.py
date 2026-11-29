@@ -19,16 +19,21 @@ from .planner import (
     ScheduleInfeasible,
     make_plan,
 )
+from .trunk import TrunkConfig
 
 HOST = "127.0.0.1"
+TRUNK_OUTAGE_MODES = ("before_invite", "after_invite")
 
 app = FastAPI(
     title="SIP Hunt Drill Desk",
-    version="1.0.0",
+    version="1.1.0",
     description=(
         "值班台打一次电话，让 2～6 台本地样例分机都有机会接听。\n\n"
         "先排程：每台分机在总时限内响足填写的秒数，同时振铃台数不超过上限。"
-        "有解时通过真实 UDP 发送 SIP 信令；无解时返回 422 且**不发出任何 SIP 包**。"
+        "有解时通过真实 UDP 发送 SIP 信令；无解时返回 422 且**不发出任何 SIP 包**。\n\n"
+        "可选启用 **SIP 中继**：主叫与中继共用一条真实 TCP 连接（带 Content-Length "
+        "粘包/拆包处理），中继再通过 UDP 与分机收发。可配置让中继在指定分机 INVITE "
+        "转发前、或转发后未回传应答时断开一次 TCP，并在重连后续演。"
     ),
 )
 
@@ -83,6 +88,34 @@ class ExtensionIn(BaseModel):
         return self
 
 
+class TrunkIn(BaseModel):
+    outage_extension: str = Field(
+        min_length=1,
+        max_length=32,
+        description="在该分机的 INVITE 上触发唯一一次 TCP 断线。",
+    )
+    outage_mode: str = Field(
+        description=(
+            "before_invite（INVITE 转发到 UDP 前断线，INVITE 需重连后补发）| "
+            "after_invite（先转发 INVITE，分机照常振铃，应答尚未回传时断线）。"
+        ),
+    )
+    outage_duration_seconds: float = Field(
+        gt=0,
+        le=300,
+        description="TCP 中继断线持续秒数；期间中继关闭监听，重连会被拒绝。",
+    )
+
+    @field_validator("outage_mode")
+    @classmethod
+    def _known_mode(cls, value: str) -> str:
+        if value not in TRUNK_OUTAGE_MODES:
+            raise ValueError(
+                f"outage_mode must be one of {', '.join(TRUNK_OUTAGE_MODES)}"
+            )
+        return value
+
+
 class DrillRequest(BaseModel):
     model_config = {
         "json_schema_extra": {
@@ -93,11 +126,14 @@ class DrillRequest(BaseModel):
                          "behavior": "answer", "answer_after_seconds": 8},
                         {"extension": "102", "ring_seconds": 15,
                          "behavior": "no_answer"},
-                        {"extension": "103", "ring_seconds": 10,
-                         "behavior": "answer_on_cancel"},
                     ],
                     "total_limit_seconds": 60,
                     "max_concurrent": 2,
+                    "trunk": {
+                        "outage_extension": "102",
+                        "outage_mode": "after_invite",
+                        "outage_duration_seconds": 3,
+                    },
                 }
             ]
         }
@@ -117,12 +153,28 @@ class DrillRequest(BaseModel):
         le=MAX_EXTENSIONS,
         description="最多同时振铃的分机台数。",
     )
+    trunk: TrunkIn | None = Field(
+        default=None,
+        description=(
+            "省略或为 null：主叫直连 UDP 的原演练。填写后启用 SIP 中继：主叫与中继"
+            "共用一条真实 TCP 连接，中继通过 UDP 与分机收发，并按配置断开一次 TCP。"
+        ),
+    )
 
     @model_validator(mode="after")
     def _unique(self) -> "DrillRequest":
         seen = [item.extension for item in self.extensions]
         if len(seen) != len(set(seen)):
             raise ValueError("extension numbers must be unique")
+        if self.trunk is not None:
+            if len(self.extensions) != 2:
+                raise ValueError(
+                    "a trunked drill must select exactly two local extensions"
+                )
+            if self.trunk.outage_extension not in seen:
+                raise ValueError(
+                    "trunk.outage_extension must be one of the drill extensions"
+                )
         return self
 
     def to_rings(self) -> list[ExtensionRing]:
@@ -130,6 +182,15 @@ class DrillRequest(BaseModel):
             ExtensionRing(item.extension, item.ring_seconds)
             for item in self.extensions
         ]
+
+    def to_trunk_config(self) -> TrunkConfig | None:
+        if self.trunk is None:
+            return None
+        return TrunkConfig(
+            outage_extension=self.trunk.outage_extension,
+            outage_mode=self.trunk.outage_mode,
+            outage_duration_seconds=self.trunk.outage_duration_seconds,
+        )
 
 
 class PlanResponse(BaseModel):
@@ -187,6 +248,7 @@ async def _start_drill(request: DrillRequest) -> Drill:
         ],
         plan=plan,
         host=HOST,
+        trunk_config=request.to_trunk_config(),
     )
     await drills.add(drill)
     await drill.start()

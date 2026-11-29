@@ -136,6 +136,28 @@
           <input id="capacity" type="number" min="1" max="6" value="2" />
         </label>
       </div>
+      <section class="panel" style="padding:12px;margin:10px 0">
+        <h2 style="margin-bottom:8px">SIP 中继（可选）</h2>
+        <label class="field" style="flex-direction:row;align-items:center;gap:8px;color:var(--text)">
+          <input id="trunk-enabled" type="checkbox" style="width:auto" />
+          启用 TCP 中继（主叫↔中继一条真实 TCP，中继↔分机走 UDP；可断开一次）
+        </label>
+        <div class="field-grid">
+          <label class="field">断线分机
+            <input id="trunk-ext" type="text" value="102" />
+          </label>
+          <label class="field">断线时机
+            <select id="trunk-mode">
+              <option value="before_invite">INVITE 转发前断线</option>
+              <option value="after_invite" selected>INVITE 转发后、应答回传前断线</option>
+            </select>
+          </label>
+          <label class="field">断线时长（秒）
+            <input id="trunk-duration" type="number" min="0.1" step="0.5" value="2" />
+          </label>
+        </div>
+        <div class="muted" style="font-size:12px">启用中继时请只保留两台分机。</div>
+      </section>
       <div class="toolbar">
         <button class="btn secondary" id="plan-btn" type="button">仅校验排程</button>
         <button class="btn" id="start-btn" type="button">开始拨打</button>
@@ -153,14 +175,19 @@
       <h2>分机状态 <span id="drill-meta" class="muted"></span></h2>
       <table>
         <thead>
-          <tr><th>分机</th><th>计划</th><th>行为</th><th>状态</th><th>振铃实测</th><th>通话中</th></tr>
+          <tr><th>分机</th><th>计划</th><th>行为</th><th>状态</th><th>起铃次数</th><th>振铃实测</th><th>通话中</th></tr>
         </thead>
-        <tbody id="phone-rows"><tr><td colspan="6" class="muted">尚未开始</td></tr></tbody>
+        <tbody id="phone-rows"><tr><td colspan="7" class="muted">尚未开始</td></tr></tbody>
       </table>
     </section>
     <section class="panel" style="margin-top:16px">
-      <h2>实际收发信令 <span id="sig-count" class="muted"></span></h2>
+      <h2>主叫 ↔ 中继 实收信令 <span id="sig-count" class="muted"></span></h2>
       <div id="signaling" class="signaling muted">尚未开始</div>
+    </section>
+    <section class="panel" id="trunk-panel" style="margin-top:16px;display:none">
+      <h2>中继 ↔ 分机 实收信令 <span id="trunk-sig-count" class="muted"></span></h2>
+      <div id="trunk-events" class="muted" style="margin-bottom:8px;font-size:12px"></div>
+      <div id="trunk-signaling" class="signaling muted">尚未开始</div>
     </section>
   </div>
 </main>
@@ -207,7 +234,7 @@ document.getElementById("del-ext").onclick = () => {
 
 function readForm() {
   const rows = [...extensionsBox.querySelectorAll(".ext-row")];
-  return {
+  const body = {
     extensions: rows.map((row) => {
       const behavior = row.querySelector(".ext-behavior").value;
       const item = {
@@ -223,6 +250,14 @@ function readForm() {
     total_limit_seconds: Number(document.getElementById("limit").value),
     max_concurrent: Number(document.getElementById("capacity").value),
   };
+  if (document.getElementById("trunk-enabled").checked) {
+    body.trunk = {
+      outage_extension: document.getElementById("trunk-ext").value.trim(),
+      outage_mode: document.getElementById("trunk-mode").value,
+      outage_duration_seconds: Number(document.getElementById("trunk-duration").value),
+    };
+  }
+  return body;
 }
 
 const banner = document.getElementById("banner");
@@ -308,6 +343,7 @@ function renderSnapshot(snap) {
       <td class="mono muted">${plan}</td>
       <td>${behavior}${ext.answer_after_seconds != null ? ` · ${ext.answer_after_seconds}s` : ""}</td>
       <td><span class="pill ${state}">${state}</span> <span class="muted">${ext.leg_state}</span></td>
+      <td class="mono">${ext.ring_count ?? 0}${ext.invite_redelivered ? ' <span class="pill">补发</span>' : ""}</td>
       <td class="mono">${ring}</td>
       <td>${ext.still_in_call ? '<span class="pill in_call">是</span>' : '<span class="muted">否</span>'}</td>
     </tr>`;
@@ -317,15 +353,42 @@ function renderSnapshot(snap) {
   const sig = snap.signaling.map((entry) => {
     const arrow = entry.direction === "sent" ? "→ 发" : "← 收";
     const cls = entry.direction === "sent" ? "dir-sent" : "dir-received";
+    const held = entry.delivered === false ? ' <span class="pill ringing">未送达·待重连</span>' : "";
     return `<div class="sig-line"><span class="muted">${entry.at_seconds.toFixed(3)}s</span>
       <span class="${cls}">${arrow}</span>
       <span class="pill">${entry.extension ?? "-"}</span>
-      ${escapeHtml(entry.start_line)}</div>`;
+      ${escapeHtml(entry.start_line)}${held}</div>`;
   }).join("");
   const box = document.getElementById("signaling");
   box.className = "signaling";
   box.innerHTML = sig || '<span class="muted">尚未开始</span>';
   document.getElementById("sig-count").textContent = `(${snap.signaling.length} 条)`;
+
+  const trunkPanel = document.getElementById("trunk-panel");
+  if (snap.trunk) {
+    trunkPanel.style.display = "";
+    const t = snap.trunk;
+    document.getElementById("trunk-events").innerHTML =
+      `中继状态：<span class="pill">${t.state}</span> 重连 ${snap.tcp_link?.reconnect_count ?? 0} 次 · ` +
+      t.events.map((e) => `${e.at_seconds.toFixed(2)}s ${e.event}`).join(" ｜ ");
+    const tsig = (snap.trunk_signaling || []).map((entry) => {
+      const arrow = entry.direction === "sent" ? "→ 发" : "← 收";
+      const cls = entry.direction === "sent" ? "dir-sent" : "dir-received";
+      const held = entry.buffered_during_outage ? ' <span class="pill ringing">断线缓存</span>' : "";
+      return `<div class="sig-line"><span class="muted">${entry.at_seconds.toFixed(3)}s</span>
+        <span class="${cls}">${arrow}</span>
+        <span class="pill">${entry.link}</span>
+        <span class="pill">${entry.extension ?? "-"}</span>
+        ${escapeHtml(entry.start_line)}${held}</div>`;
+    }).join("");
+    const tbox = document.getElementById("trunk-signaling");
+    tbox.className = "signaling";
+    tbox.innerHTML = tsig || '<span class="muted">尚未开始</span>';
+    document.getElementById("trunk-sig-count").textContent =
+      `(${(snap.trunk_signaling || []).length} 条)`;
+  } else {
+    trunkPanel.style.display = "none";
+  }
 
   const hangupBtn = document.getElementById("hangup-btn");
   hangupBtn.disabled = !(snap.status === "connected" && snap.connected_extension);

@@ -17,7 +17,67 @@
      分支发送 `CANCEL`。
    - 未被选中的分支即使在取消之后才回 `200 OK` 给 INVITE，演练台也会补发 `ACK`
      和 `BYE`（样例分机支持"CANCEL 时恰好回 INVITE 的 200"的竞态行为）。
-5. 查询接口返回接通分机、每台话机是否仍在通话、以及实际收发的每一条信令。
+5. 查询接口返回接通分机、每台话机是否仍在通话、各分机**起铃次数**，以及两段链路
+   （主叫↔中继、中继↔分机）实际收发的每一条信令。
+
+## SIP 中继与 TCP 断线续演
+
+可选在请求里带 `trunk` 启用一条 SIP 中继（中继演练必须恰好选**两台**本地分机）：
+
+```
+主叫(Drill)  <── 一条真实 TCP 连接 ──>  SipTrunk  <── UDP ──>  两台样例分机
+```
+
+- 主叫与中继**共用同一条 TCP 连接**，中继再通过 UDP 与分机收发 SIP。
+- TCP 侧按 `Content-Length` 做流式组帧（`SipStreamDeframer`），无论网络把报文
+  拆成多小的段、还是把多条报文粘在一次读取里，都能还原出完整 SIP 报文。
+- 可配置唯一一次断线：
+  - `before_invite`：在指定分机的 INVITE **转发到 UDP 之前**断开 TCP（该 INVITE
+    未送达）；
+  - `after_invite`：先把该 INVITE 转发到 UDP（分机照常振铃/接听），在应答回传前
+    断开 TCP。
+- 断线期间中继**同时关闭 TCP 监听**，主叫的重连在断线时长内会被拒绝，到点后监听
+  在原端口恢复，主叫自动重连。
+- 断线期间分机在 UDP 侧照常振铃和接听；中继把这期间收到的 UDP 应答**缓存**，重连
+  后按原顺序回放（信令里带 `buffered_during_outage` 标记）。
+- 重连后续演规则：
+  - 沿用原排程；已响过的分机不会再响（分机对 INVITE 重传只重发上一条应答，
+    `ring_count` 不重复增长）。
+  - 重连先 FIFO 结清断线时未送达的 `CANCEL`/`ACK`/`BYE`；
+  - 再用中继回送的带内对账标记（实际已转发 INVITE 的 Call-ID 集合）核对：只有
+    **从未被中继转发、且原振铃时段尚未结束、且未被取消**的 INVITE 才补发；原时段
+    已结束的不补发。
+  - 只有在**原振铃时段内**到达主叫、且该分支尚未取消的接听 200 才会接通；迟到的
+    200 不接通，但仍补发 `ACK` 再发 `BYE` 收尾。
+- 接通后仍可用原 `POST /api/drills/{id}/hangup` 挂断；不带 `trunk` 的演练仍是
+  原来的主叫直连 UDP，行为不变。
+
+中继请求示例：
+
+```json
+{
+  "extensions": [
+    {"extension": "101", "ring_seconds": 10, "behavior": "answer", "answer_after_seconds": 2},
+    {"extension": "102", "ring_seconds": 10, "behavior": "no_answer"}
+  ],
+  "total_limit_seconds": 40,
+  "max_concurrent": 1,
+  "trunk": {
+    "outage_extension": "102",
+    "outage_mode": "after_invite",
+    "outage_duration_seconds": 2
+  }
+}
+```
+
+`GET /api/drills/{id}` 在中继演练时额外返回：
+
+- `transport`（`tcp-trunk` / `direct-udp`）、`tcp_link`（连接/重连次数、本地端口）、
+  `trunk`（中继状态、断线事件、已转发 INVITE、缓存条数）；
+- `trunk_signaling`：中继↔分机这段链路的实收信令（区分 `trunk-tcp`/`trunk-udp`、
+  发送/接收方向、是否断线缓存）；
+- 每台分机的 `ring_count`（起铃次数）与 `invite_redelivered`（INVITE 是否补发）。
+
 
 ## 样例分机行为
 
@@ -86,8 +146,9 @@ uvicorn app.main:app --reload
 ```
 
 `GET /api/drills/{id}` 返回 `status`（`running`/`connected`/`no_answer`/`ended`）、
-`connected_extension`、每台分机的 `state`/`still_in_call`/`ring_seconds_observed`，
-以及 `signaling` 数组中按时间排序的实际收发报文（含原始 SIP 文本）。
+`connected_extension`、每台分机的 `state`/`still_in_call`/`ring_count`/
+`ring_seconds_observed`，以及 `signaling` 数组中按时间排序的实际收发报文（含原始
+SIP 文本）。中继演练另含 `trunk_signaling` 第二段链路信令。
 
 ## 排程语义
 
@@ -105,4 +166,13 @@ pytest
 ```
 
 测试覆盖：排程与穷举结果逐例对照、SIP 报文编解码、真实 UDP 演练（接听停拨、
-无接听响满时长、迟到 200 补 ACK+BYE），以及 HTTP 接口。
+无接听响满时长、迟到 200 补 ACK+BYE）、TCP 粘包/拆包组帧，以及中继两种断线
+（转发前 / 转发后）下的重连续演、INVITE 补发与不补发、断线 CANCEL 结清、缓存
+应答回放、窗口内/窗口外接听判定，和 HTTP 接口。
+
+对运行中的服务做端到端核对：
+
+```bash
+python scripts/smoke_test.py          # 原直连 UDP 演练
+python scripts/trunk_smoke_test.py    # 中继两处断线（before_invite / after_invite）
+```

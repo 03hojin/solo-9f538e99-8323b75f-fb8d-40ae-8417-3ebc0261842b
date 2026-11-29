@@ -1,10 +1,21 @@
-"""One hunt-drill call: real UDP SIP, sample extensions and signaling trace."""
+"""One hunt-drill call: real SIP legs, sample extensions and signaling trace.
+
+Two transports are supported for the outbound caller side:
+
+* direct mode - the caller talks to every sample phone over UDP itself (the
+  original drill);
+* trunk mode  - every caller message goes over one real TCP connection to a
+  :class:`~app.trunk.SipTrunk`, which relays to the phones over UDP.  The TCP
+  link may be torn down once mid-drill; the drill queues undelivered messages,
+  reconciles INVITEs against what the trunk actually forwarded, and resumes
+  the same plan after reconnect.
+"""
 
 from __future__ import annotations
 
 import asyncio
 import secrets
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from .planner import Plan, RingSlot
@@ -16,6 +27,7 @@ from .sip import (
     new_call_id,
     new_tag,
 )
+from .trunk import SipTrunk, TcpCallerLink, TrunkConfig
 
 BEHAVIOR_NO_ANSWER = "no_answer"
 BEHAVIOR_ANSWER = "answer"
@@ -24,6 +36,7 @@ BEHAVIORS = (BEHAVIOR_NO_ANSWER, BEHAVIOR_ANSWER, BEHAVIOR_ANSWER_ON_CANCEL)
 
 NO_ANSWER_GRACE_SECONDS = 2.5
 HANGUP_GRACE_SECONDS = 2.0
+OUTAGE_WAIT_LIMIT_SECONDS = 60.0
 
 
 @dataclass(frozen=True)
@@ -46,6 +59,10 @@ class Leg:
     cseq: int
     status: str = "scheduled"
     invite_sent_at: float | None = None
+    # Whether an INVITE for this leg is known to have crossed the trunk/UDP
+    # socket.  Reconciled after a TCP outage.
+    invite_delivered: bool = False
+    invite_redelivered: bool = False
     cancel_sent_at: float | None = None
     answer_at: float | None = None
     bye_sent_at: float | None = None
@@ -93,6 +110,9 @@ class SamplePhone:
         self.dialed = False
         self.ring_started_at: float | None = None
         self.ring_observed: float | None = None
+        # Number of times this phone actually started ringing.  An INVITE
+        # retransmission repeats the last response and must not increment it.
+        self.ring_count = 0
         self.answer_task: asyncio.TimerHandle | None = None
         self.invite_msg: SipMessage | None = None
         self.cancel_msg: SipMessage | None = None
@@ -225,6 +245,7 @@ class SamplePhone:
         self.dialed = True
         self.answered = False
         self.state = "ringing"
+        self.ring_count += 1
         self.ring_started_at = self.drill.relative_now()
         self.ring_observed = None
         self._send(self._response(message, 180, "Ringing"))
@@ -336,6 +357,7 @@ class SamplePhone:
             "still_in_call": self.in_call,
             "dialed": self.dialed,
             "answered": self.answered,
+            "ring_count": self.ring_count,
             "ring_seconds_observed": self.ring_observed,
             "call_id": self.call_id,
         }
@@ -366,11 +388,14 @@ class Drill:
         specs: list[PhoneSpec],
         plan: Plan,
         host: str = "127.0.0.1",
+        trunk_config: TrunkConfig | None = None,
     ) -> None:
         self.drill_id = drill_id
         self.specs = specs
         self.plan = plan
         self.host = host
+        self.trunk_config = trunk_config
+        self.trunk_mode = trunk_config is not None
         self.created_at = datetime.now(timezone.utc)
         self.status = "created"
         self.connected_extension: str | None = None
@@ -381,6 +406,14 @@ class Drill:
         self.notes: list[dict] = []
         self.caller_transport: asyncio.DatagramTransport | None = None
         self.caller_port: int | None = None
+        self.trunk: SipTrunk | None = None
+        self.tcp_link: TcpCallerLink | None = None
+        # Outbound messages that never made it across the TCP link, replayed in
+        # FIFO order once the connection is restored.
+        self._pending_outbound: list[tuple[Leg, SipMessage]] = []
+        # Authoritative Call-IDs the trunk actually forwarded over UDP,
+        # delivered in-band by the trunk after every (re)connection.
+        self._trunk_forwarded: set[str] = set()
         self.loop: asyncio.AbstractEventLoop | None = None
         self.t0: float = 0.0
         self._winner = asyncio.Event()
@@ -393,14 +426,31 @@ class Drill:
     async def start(self) -> None:
         self.loop = asyncio.get_running_loop()
         self.t0 = self.loop.time()
-        self.caller_transport, _ = await self.loop.create_datagram_endpoint(
-            lambda: _CallerProtocol(self), local_addr=(self.host, 0)
-        )
-        self.caller_port = self.caller_transport.get_extra_info("sockname")[1]
-        for spec in self.specs:
-            phone = SamplePhone(self, spec, self.host)
-            await phone.start()
-            self.phones[spec.extension] = phone
+        if self.trunk_mode:
+            self.trunk = SipTrunk(self.trunk_config, host=self.host)
+            await self.trunk.start()
+            self.tcp_link = TcpCallerLink(
+                self.host,
+                self.trunk.tcp_port or 0,
+                on_frame=self.on_trunk_tcp_frame,
+                on_restored=self._on_link_restored,
+                on_recon=self._on_trunk_recon,
+            )
+            await self.tcp_link.start()
+            self.caller_port = self.tcp_link.local_port
+            for spec in self.specs:
+                phone = SamplePhone(self, spec, self.host)
+                await phone.start()
+                self.phones[spec.extension] = phone
+        else:
+            self.caller_transport, _ = await self.loop.create_datagram_endpoint(
+                lambda: _CallerProtocol(self), local_addr=(self.host, 0)
+            )
+            self.caller_port = self.caller_transport.get_extra_info("sockname")[1]
+            for spec in self.specs:
+                phone = SamplePhone(self, spec, self.host)
+                await phone.start()
+                self.phones[spec.extension] = phone
         for slot in self.plan.slots:
             phone = self.phones[slot.extension]
             self.legs[slot.extension] = Leg(
@@ -424,6 +474,10 @@ class Drill:
                 pass
         for phone in self.phones.values():
             phone.close()
+        if self.tcp_link is not None:
+            await self.tcp_link.close()
+        if self.trunk is not None:
+            await self.trunk.close()
         if self.caller_transport is not None:
             self.caller_transport.close()
 
@@ -448,6 +502,16 @@ class Drill:
     def contact_uri(self) -> str:
         return f"sip:drill@{self.host}:{self.caller_port}"
 
+    @property
+    def transport_label(self) -> str:
+        return "TCP" if self.trunk_mode else "UDP"
+
+    @property
+    def link_down(self) -> bool:
+        return self.trunk_mode and (
+            self.tcp_link is None or not self.tcp_link.up
+        )
+
     def note(self, text: str) -> None:
         self.notes.append({"at_seconds": round(self.relative_now(), 3), "text": text})
 
@@ -457,6 +521,9 @@ class Drill:
         message: SipMessage,
         extension: str | None,
         addr: tuple[str, int] | None,
+        *,
+        link: str | None = None,
+        delivered: bool = True,
     ) -> None:
         self._seq += 1
         peer = f"{addr[0]}:{addr[1]}" if addr else None
@@ -465,21 +532,54 @@ class Drill:
                 "seq": self._seq,
                 "at_seconds": round(self.relative_now(), 3),
                 "direction": direction,
+                "link": link or ("caller-tcp" if self.trunk_mode else "caller-udp"),
                 "extension": extension,
                 "peer": peer,
-                # "sent" = drill -> sample phone, "received" = phone -> drill
+                # "sent" = drill -> next hop, "received" = next hop -> drill
                 "method": message.method,
                 "status": message.status_code,
                 "call_id": message.get("Call-ID"),
                 "cseq": message.get("CSeq"),
+                "delivered": delivered,
                 "start_line": message.start_line,
                 "raw": message.to_bytes().decode("utf-8", errors="replace"),
             }
         )
 
     # -- outgoing SIP --------------------------------------------------------
-    def _send_invite(self, leg: Leg) -> None:
-        if self.loop is None or self.caller_transport is None:
+    def _dispatch_outbound(self, leg: Leg, message: SipMessage) -> bool:
+        """Send one message over the active caller link.
+
+        Direct mode always delivers over UDP.  In trunk mode the message goes
+        over the single TCP connection; if that connection is down it is queued
+        and replayed in order after reconnect.  Returns whether it was handed
+        to a live socket immediately.
+        """
+        addr = (self.host, leg.phone.port or 0)
+        if not self.trunk_mode:
+            assert self.caller_transport is not None
+            self.caller_transport.sendto(message.to_bytes(), addr)
+            self.record("sent", message, leg.slot.extension, addr)
+            return True
+        assert self.tcp_link is not None
+        if self.tcp_link.try_write(message.to_bytes()):
+            self.record("sent", message, leg.slot.extension,
+                        (self.host, self.trunk.tcp_port or 0) if self.trunk else None)
+            return True
+        self._pending_outbound.append((leg, message))
+        self.record(
+            "sent", message, leg.slot.extension,
+            (self.host, self.trunk.tcp_port or 0) if self.trunk else None,
+            delivered=False,
+        )
+        self.note(
+            f"{leg.slot.extension}: {message.method} queued while the TCP trunk "
+            f"link is down ({len(self._pending_outbound)} pending)"
+        )
+        return False
+
+    def _send_invite(self, leg: Leg, *, redelivery: bool = False) -> None:
+        if self.loop is None:
             return
         if self.loop.time() > self.t0 + leg.slot.stop:
             leg.status = "skipped"
@@ -497,21 +597,27 @@ class Drill:
             local_port=self.caller_port or 0,
             branch=leg.branch,
             from_tag=leg.from_tag,
+            transport=self.transport_label,
             body=_sdp(self.host, 49999, leg.cseq),
         )
         leg.invite_sent_at = self.loop.time()
-        leg.status = "inviting"
-        self.caller_transport.sendto(
-            message.to_bytes(), (self.host, leg.phone.port or 0)
-        )
-        self.record("sent", message, leg.slot.extension, None)
+        if redelivery:
+            leg.invite_redelivered = True
+        if leg.status in ("scheduled", "queued"):
+            leg.status = "inviting"
+        delivered = self._dispatch_outbound(leg, message)
+        if delivered:
+            leg.invite_delivered = True
+        elif leg.status == "inviting":
+            leg.status = "queued"
         self.note(
-            f"{leg.slot.extension}: INVITE sent, plan window "
+            f"{leg.slot.extension}: INVITE {'re-' if redelivery else ''}sent"
+            f"{' (queued for reconnect)' if not delivered else ''}, plan window "
             f"{leg.slot.start}-{leg.slot.stop}s"
         )
 
     def _send_cancel(self, leg: Leg) -> None:
-        if self.loop is None or self.caller_transport is None:
+        if self.loop is None:
             return
         if leg.cancel_sent_at is not None or leg.answered:
             return
@@ -527,26 +633,26 @@ class Drill:
             local_port=self.caller_port or 0,
             branch=leg.branch,
             from_tag=leg.from_tag,
+            transport=self.transport_label,
         )
         leg.cancel_sent_at = self.loop.time()
-        if leg.status in ("inviting", "ringing"):
+        if leg.status in ("inviting", "ringing", "queued"):
             leg.status = "cancelling"
-        self.caller_transport.sendto(
-            message.to_bytes(), (self.host, leg.phone.port or 0)
+        delivered = self._dispatch_outbound(leg, message)
+        if not delivered and leg.status != "cancelling":
+            leg.status = "cancelling"
+        self.note(
+            f"{leg.slot.extension}: CANCEL sent"
+            f"{' (queued for reconnect)' if not delivered else ''}"
         )
-        self.record("sent", message, leg.slot.extension, None)
-        self.note(f"{leg.slot.extension}: CANCEL sent")
 
     def _send_ack_for_2xx(self, leg: Leg, response: SipMessage) -> None:
-        if self.loop is None or self.caller_transport is None:
-            return
         remote_tag = response.to_tag
         leg.remote_tag = remote_tag
         leg.contact_uri = response.get("Contact") or leg.phone.uri
-        uri = leg.contact_uri
         message = build_request(
             method="ACK",
-            uri=uri,
+            uri=leg.contact_uri,
             from_uri=self.from_uri,
             to_uri=leg.phone.uri,
             call_id=leg.call_id,
@@ -557,16 +663,12 @@ class Drill:
             branch=new_branch(),
             from_tag=leg.from_tag,
             to_tag=remote_tag,
+            transport=self.transport_label,
         )
         leg.ack_sent = True
-        self.caller_transport.sendto(
-            message.to_bytes(), (self.host, leg.phone.port or 0)
-        )
-        self.record("sent", message, leg.slot.extension, None)
+        self._dispatch_outbound(leg, message)
 
     def _send_ack_for_error(self, leg: Leg, response: SipMessage) -> None:
-        if self.loop is None or self.caller_transport is None:
-            return
         message = build_request(
             method="ACK",
             uri=leg.phone.uri,
@@ -580,14 +682,12 @@ class Drill:
             branch=leg.branch,
             from_tag=leg.from_tag,
             to_tag=response.to_tag,
+            transport=self.transport_label,
         )
-        self.caller_transport.sendto(
-            message.to_bytes(), (self.host, leg.phone.port or 0)
-        )
-        self.record("sent", message, leg.slot.extension, None)
+        self._dispatch_outbound(leg, message)
 
     def _send_bye(self, leg: Leg) -> None:
-        if self.loop is None or self.caller_transport is None:
+        if self.loop is None:
             return
         if leg.bye_sent_at is not None:
             return
@@ -604,26 +704,38 @@ class Drill:
             branch=new_branch(),
             from_tag=leg.from_tag,
             to_tag=leg.remote_tag,
+            transport=self.transport_label,
         )
         leg.bye_sent_at = self.loop.time()
         leg.status = "bye_sent"
-        self.caller_transport.sendto(
-            message.to_bytes(), (self.host, leg.phone.port or 0)
-        )
-        self.record("sent", message, leg.slot.extension, None)
+        self._dispatch_outbound(leg, message)
         self.note(f"{leg.slot.extension}: BYE sent")
 
     # -- incoming SIP --------------------------------------------------------
+    def on_trunk_tcp_frame(self, data: bytes) -> None:
+        """A complete SIP frame arrived from the trunk's TCP connection."""
+        self._handle_inbound(data, addr=None)
+
     def on_caller_datagram(self, data: bytes, addr: tuple[str, int]) -> None:
+        self._handle_inbound(data, addr=addr)
+
+    def _handle_inbound(
+        self, data: bytes, addr: tuple[str, int] | None
+    ) -> None:
         try:
             message = SipMessage.parse(data)
         except ValueError:
-            self.note(f"malformed SIP from {addr[0]}:{addr[1]}")
+            self.note(
+                f"malformed SIP from {addr[0]}:{addr[1]}" if addr
+                else "malformed SIP frame from trunk"
+            )
             return
         call_id = message.get("Call-ID")
         leg = self.legs.get(self._extension_for_call(call_id))
         if leg is None:
-            self.note(f"ignored SIP from {addr[0]}:{addr[1]}: unknown Call-ID")
+            self.note(
+                f"ignored SIP from {addr or 'trunk'}: unknown Call-ID"
+            )
             return
         self.record("received", message, leg.slot.extension, addr)
         code = message.status_code
@@ -631,8 +743,9 @@ class Drill:
             return  # sample phones never send requests in this drill
         cseq_method = message.cseq_method
         if code < 200:
-            if leg.status in ("inviting", "ringing"):
+            if leg.status in ("inviting", "ringing", "queued"):
                 leg.status = "ringing"
+                leg.invite_delivered = True
             return
         if code == 200 and cseq_method == "INVITE":
             self._on_200_invite(leg, message, addr)
@@ -648,7 +761,7 @@ class Drill:
             self.note(f"{leg.slot.extension}: BYE accepted")
             return
         if cseq_method == "INVITE":
-            # Any other final response (487 after CANCEL, etc.).
+            # Any other final response (487 after CANCEL, 481, etc.).
             self._send_ack_for_error(leg, message)
             leg.final_code = code
             leg.terminal = True
@@ -697,7 +810,7 @@ class Drill:
             for other in self.legs.values():
                 if other is leg:
                     continue
-                if other.status == "scheduled":
+                if other.status in ("scheduled", "queued"):
                     other.status = "skipped"
                 elif other.cancel_sent_at is None and other.status in (
                     "inviting",
@@ -719,6 +832,67 @@ class Drill:
             leg.status = "late_answered"
         self._send_ack_for_2xx(leg, response)
         self._send_bye(leg)
+
+    # -- link outage / recovery ----------------------------------------------
+    def _on_trunk_recon(self, forwarded_call_ids: set[str]) -> None:
+        self._trunk_forwarded = set(forwarded_call_ids)
+        # The trunk's marker is authoritative: correct any optimistic flag from
+        # a write that only reached a socket already being torn down.
+        for leg in self.legs.values():
+            if leg.call_id not in forwarded_call_ids:
+                leg.invite_delivered = False
+        self.note(
+            "trunk reconciliation: "
+            f"{len(forwarded_call_ids)} INVITE(s) confirmed forwarded over UDP"
+        )
+
+    def _on_link_restored(self) -> None:
+        """Resume the original drill after the single TCP outage heals."""
+        if self.loop is None:
+            return
+        reconnect_no = self.tcp_link.reconnect_count if self.tcp_link else 0
+        self.note(
+            f"TCP link restored (reconnect #{reconnect_no}); "
+            "settling undelivered signaling"
+        )
+        # The trunk's in-band marker is the authoritative delivery record:
+        # a write into a dying socket buffer does not count as forwarded.
+        forwarded = set(self._trunk_forwarded)
+        # 1) Replay every queued non-INVITE message in FIFO order: the CANCELs
+        #    that could not be delivered during the outage are settled first.
+        pending, self._pending_outbound = self._pending_outbound, []
+        for leg, message in pending:
+            self.note(f"{leg.slot.extension}: redelivering queued {message.method}")
+            self._dispatch_outbound(leg, message)
+        # 2) INVITE reconciliation: only legs whose INVITE never crossed the
+        #    trunk, and whose original ring window is still open, get a fresh
+        #    INVITE.  Phones that already rang answer the repeat with the last
+        #    response, so an extension never rings twice.
+        for leg in self.legs.values():
+            if self.winner is not None:
+                break
+            if leg.call_id in forwarded:
+                leg.invite_delivered = True
+                continue
+            # The trunk never saw this INVITE; any local "delivered" flag was
+            # an optimistic write into a socket that was already closing.
+            leg.invite_delivered = False
+            if leg.status in ("scheduled", "queued", "inviting"):
+                window_open = self.loop.time() <= self.t0 + leg.slot.stop
+                # A CANCEL decided during the outage must be settled as a
+                # CANCEL, never overtaken by a fresh INVITE.
+                if window_open and leg.cancel_sent_at is None:
+                    self.note(
+                        f"{leg.slot.extension}: INVITE never reached the trunk; "
+                        f"redelivering inside its original window"
+                    )
+                    self._send_invite(leg, redelivery=True)
+                else:
+                    leg.status = "skipped"
+                    self.note(
+                        f"{leg.slot.extension}: original ring window over (or "
+                        f"already cancelled); undelivered INVITE is not redelivered"
+                    )
 
     # -- scheduling ----------------------------------------------------------
     async def _sleep_until(self, when: float) -> bool:
@@ -744,7 +918,7 @@ class Drill:
             if self.winner is not None:
                 return
             leg = self.legs[slot.extension]
-            if leg.status != "scheduled":
+            if leg.status not in ("scheduled", "queued"):
                 continue
             self._send_invite(leg)
 
@@ -753,12 +927,12 @@ class Drill:
             if not await self._sleep_until(self.t0 + slot.stop):
                 return
             # Let anything already queued (a 200 sent at the very end of the
-            # ring window) be processed before deciding to cancel.
+            # ring window, or a buffered trunk reply) be processed first.
             await asyncio.sleep(0)
             if self.winner is not None:
                 return
             leg = self.legs[slot.extension]
-            if leg.status in ("inviting", "ringing") and leg.cancel_sent_at is None:
+            if leg.status in ("inviting", "ringing", "queued") and leg.cancel_sent_at is None:
                 self._send_cancel(leg)
 
     async def _run(self) -> None:
@@ -789,7 +963,7 @@ class Drill:
         if self.winner is not None:
             self.status = "connected"
             for leg in self.legs.values():
-                if leg.status == "scheduled":
+                if leg.status in ("scheduled", "queued"):
                     leg.status = "skipped"
         else:
             await self._finalize_no_answer()
@@ -799,12 +973,17 @@ class Drill:
     async def _finalize_no_answer(self) -> None:
         assert self.loop is not None
         deadline = self.loop.time() + NO_ANSWER_GRACE_SECONDS
+        outage_limit = self.loop.time() + OUTAGE_WAIT_LIMIT_SECONDS
         while self.loop.time() < deadline:
             if all(
                 leg.terminal or leg.status == "skipped"
                 for leg in self.legs.values()
             ):
                 return
+            # A trunk outage can hold every final response on the relay: keep
+            # waiting (bounded) until the link heals and replies are replayed.
+            if self.link_down and self.loop.time() < outage_limit:
+                deadline = min(outage_limit, self.loop.time() + 1.0)
             await asyncio.sleep(0.02)
         for leg in self.legs.values():
             if leg.terminal or leg.status == "skipped":
@@ -837,6 +1016,10 @@ class Drill:
         return {
             "drill_id": self.drill_id,
             "status": self.status,
+            "transport": "tcp-trunk" if self.trunk_mode else "direct-udp",
+            "trunk": self.trunk.snapshot() if self.trunk is not None else None,
+            "tcp_link": self.tcp_link.snapshot() if self.tcp_link is not None else None,
+            "pending_outbound": len(self._pending_outbound),
             "created_at": self.created_at.isoformat(),
             "elapsed_seconds": round(self.relative_now(), 3),
             "caller_port": self.caller_port,
@@ -850,9 +1033,14 @@ class Drill:
                     "planned_start_seconds": self.legs[spec.extension].slot.start,
                     "planned_stop_seconds": self.legs[spec.extension].slot.stop,
                     "leg_state": self.legs[spec.extension].status,
+                    "invite_delivered": self.legs[spec.extension].invite_delivered,
+                    "invite_redelivered": self.legs[spec.extension].invite_redelivered,
                 }
                 for spec in self.specs
             ],
             "signaling": list(self.signaling),
+            "trunk_signaling": (
+                list(self.trunk.signaling) if self.trunk is not None else []
+            ),
             "notes": list(self.notes),
         }
