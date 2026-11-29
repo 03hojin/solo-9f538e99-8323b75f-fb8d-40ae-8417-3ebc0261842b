@@ -1,0 +1,395 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>SIP 寻线演练台</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0f1419;
+    --panel: #182027;
+    --panel-2: #202a33;
+    --line: #2c3946;
+    --text: #dbe6ef;
+    --muted: #8ba0b3;
+    --accent: #4fc3f7;
+    --ok: #5ddb8a;
+    --bad: #ff6b6b;
+    --warn: #f2c94c;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.5 ui-sans-serif, system-ui, "Segoe UI", "PingFang SC", sans-serif;
+  }
+  header { padding: 20px 28px 8px; border-bottom: 1px solid var(--line); }
+  header h1 { margin: 0 0 4px; font-size: 20px; }
+  header p { margin: 0 0 12px; color: var(--muted); }
+  main { display: grid; grid-template-columns: 420px 1fr; gap: 20px; padding: 20px 28px 40px; }
+  @media (max-width: 1100px) { main { grid-template-columns: 1fr; } }
+  section.panel {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 16px;
+  }
+  h2 { font-size: 15px; margin: 0 0 12px; color: var(--accent); }
+  .ext-row {
+    display: grid;
+    grid-template-columns: 1fr 84px 1fr 78px;
+    gap: 8px;
+    align-items: center;
+    margin-bottom: 8px;
+  }
+  .ext-row input, .ext-row select {
+    width: 100%;
+    background: var(--panel-2);
+    border: 1px solid var(--line);
+    color: var(--text);
+    border-radius: 6px;
+    padding: 6px 8px;
+    font: inherit;
+  }
+  .field-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+    margin: 14px 0;
+  }
+  label.field { display: flex; flex-direction: column; gap: 4px; color: var(--muted); font-size: 12px; }
+  label.field input {
+    background: var(--panel-2);
+    border: 1px solid var(--line);
+    color: var(--text);
+    border-radius: 6px;
+    padding: 7px 9px;
+    font: inherit;
+  }
+  .btn {
+    background: var(--accent);
+    color: #04161f;
+    border: 0;
+    border-radius: 6px;
+    padding: 8px 14px;
+    font-weight: 600;
+    cursor: pointer;
+    font: inherit;
+  }
+  .btn.secondary { background: var(--panel-2); color: var(--text); border: 1px solid var(--line); }
+  .btn:disabled { opacity: .5; cursor: not-allowed; }
+  .toolbar { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
+  .banner { border-radius: 8px; padding: 10px 12px; margin: 12px 0; font-size: 13px; }
+  .banner.error { background: rgba(255,107,107,.12); border: 1px solid var(--bad); }
+  .banner.ok { background: rgba(93,219,138,.1); border: 1px solid var(--ok); }
+  .banner.info { background: rgba(79,195,247,.08); border: 1px solid var(--line); }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; }
+  .pill { border-radius: 999px; padding: 1px 9px; font-size: 12px; border: 1px solid var(--line); }
+  .pill.ringing { color: var(--accent); border-color: var(--accent); }
+  .pill.answered, .pill.in_call { color: var(--ok); border-color: var(--ok); }
+  .pill.cancelled, .pill.ended { color: var(--muted); }
+  .pill.idle, .pill.scheduled { color: var(--warn); border-color: var(--warn); }
+  .signaling {
+    max-height: 420px;
+    overflow: auto;
+    font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace;
+    background: #0a0f14;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 8px;
+    white-space: pre-wrap;
+    word-break: break-all;
+  }
+  .sig-line { padding: 2px 0; border-bottom: 1px dotted #1c262f; }
+  .dir-sent { color: #7fd1ff; }
+  .dir-received { color: #b8f1c8; }
+  .muted { color: var(--muted); }
+  .plan-grid { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+  .lane { display: flex; gap: 6px; align-items: center; font-size: 12px; }
+  .lane .bar { height: 14px; border-radius: 4px; background: var(--accent); opacity: .75; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+</style>
+</head>
+<body>
+<header>
+  <h1>SIP 寻线演练台</h1>
+  <p>一次外呼，多台分机依次/并发振铃。排程无解时不发任何 SIP 包；有解则按秒真实收发 UDP SIP 信令。</p>
+</header>
+<main>
+  <div>
+    <section class="panel">
+      <h2>样例分机（2–6 台）</h2>
+      <div id="extensions"></div>
+      <div class="toolbar">
+        <button class="btn secondary" id="add-ext" type="button">+ 添加分机</button>
+        <button class="btn secondary" id="del-ext" type="button">− 删除末行</button>
+      </div>
+      <div class="field-grid">
+        <label class="field">总时限（秒）
+          <input id="limit" type="number" min="1" value="60" />
+        </label>
+        <label class="field">最多同时振铃（台）
+          <input id="capacity" type="number" min="1" max="6" value="2" />
+        </label>
+      </div>
+      <div class="toolbar">
+        <button class="btn secondary" id="plan-btn" type="button">仅校验排程</button>
+        <button class="btn" id="start-btn" type="button">开始拨打</button>
+        <button class="btn secondary" id="hangup-btn" type="button" disabled>挂断</button>
+      </div>
+      <div id="banner"></div>
+    </section>
+    <section class="panel" style="margin-top:16px">
+      <h2>排程</h2>
+      <div id="plan" class="muted">尚未排程</div>
+    </section>
+  </div>
+  <div>
+    <section class="panel">
+      <h2>分机状态 <span id="drill-meta" class="muted"></span></h2>
+      <table>
+        <thead>
+          <tr><th>分机</th><th>计划</th><th>行为</th><th>状态</th><th>振铃实测</th><th>通话中</th></tr>
+        </thead>
+        <tbody id="phone-rows"><tr><td colspan="6" class="muted">尚未开始</td></tr></tbody>
+      </table>
+    </section>
+    <section class="panel" style="margin-top:16px">
+      <h2>实际收发信令 <span id="sig-count" class="muted"></span></h2>
+      <div id="signaling" class="signaling muted">尚未开始</div>
+    </section>
+  </div>
+</main>
+<script>
+const behaviors = [
+  ["no_answer", "不接"],
+  ["answer", "定时接听"],
+  ["answer_on_cancel", "CANCEL 时回 200"],
+];
+
+function extRow(ext = {}, index = 0) {
+  const row = document.createElement("div");
+  row.className = "ext-row";
+  row.innerHTML = `
+    <input class="ext-name" placeholder="分机号，如 101" value="${ext.extension ?? (100 + index + 1)}" />
+    <input class="ext-ring" type="number" min="1" value="${ext.ring_seconds ?? 10}" title="振铃秒数" />
+    <select class="ext-behavior">
+      ${behaviors.map(([v, label]) => `<option value="${v}" ${ext.behavior === v ? "selected" : ""}>${label}</option>`).join("")}
+    </select>
+    <input class="ext-answer" type="number" min="0" value="${ext.answer_after_seconds ?? 3}" title="定时接听秒数" />
+  `;
+  const select = row.querySelector(".ext-behavior");
+  const answer = row.querySelector(".ext-answer");
+  const sync = () => {
+    answer.disabled = select.value !== "answer";
+    answer.title = select.value === "answer" ? "收到 INVITE 后第几秒接听（须小于振铃秒数）" : "仅“定时接听”可用";
+  };
+  select.addEventListener("change", sync);
+  sync();
+  return row;
+}
+
+const extensionsBox = document.getElementById("extensions");
+for (let i = 0; i < 3; i++) extensionsBox.appendChild(extRow({}, i));
+
+document.getElementById("add-ext").onclick = () => {
+  if (extensionsBox.children.length >= 6) return;
+  extensionsBox.appendChild(extRow({}, extensionsBox.children.length));
+};
+document.getElementById("del-ext").onclick = () => {
+  if (extensionsBox.children.length <= 2) return;
+  extensionsBox.lastElementChild.remove();
+};
+
+function readForm() {
+  const rows = [...extensionsBox.querySelectorAll(".ext-row")];
+  return {
+    extensions: rows.map((row) => {
+      const behavior = row.querySelector(".ext-behavior").value;
+      const item = {
+        extension: row.querySelector(".ext-name").value.trim(),
+        ring_seconds: Number(row.querySelector(".ext-ring").value),
+        behavior,
+      };
+      if (behavior === "answer") {
+        item.answer_after_seconds = Number(row.querySelector(".ext-answer").value);
+      }
+      return item;
+    }),
+    total_limit_seconds: Number(document.getElementById("limit").value),
+    max_concurrent: Number(document.getElementById("capacity").value),
+  };
+}
+
+const banner = document.getElementById("banner");
+function showBanner(kind, text) {
+  banner.innerHTML = `<div class="banner ${kind}">${text}</div>`;
+}
+
+function renderPlan(plan) {
+  const box = document.getElementById("plan");
+  if (!plan) { box.className = "muted"; box.textContent = "尚未排程"; return; }
+  if (plan.feasible === false) {
+    const example = (plan.example_optimal_lanes || []).map((lane) =>
+      `<div class="lane"><span class="muted">最省方案需 ${lane.lane_seconds}s：</span>${
+        lane.extensions.map((e) => `<span class="pill">${e.extension} · ${e.ring_seconds}s</span>`).join("")
+      }</div>`).join("");
+    box.className = "";
+    box.innerHTML = `<div class="banner error"><strong>无可行排程：</strong>${plan.reason}</div>${example}`;
+    return;
+  }
+  const limit = plan.limit_seconds;
+  const rows = plan.slots.map((slot) => {
+    const left = (slot.start_seconds / limit) * 100;
+    const width = (slot.ring_seconds / limit) * 100;
+    return `<div class="lane">
+      <span style="width:44px">${slot.extension}</span>
+      <div style="flex:1;background:#0a0f14;border-radius:4px;position:relative;height:14px">
+        <div class="bar" style="position:absolute;left:${left}%;width:${width}%"></div>
+      </div>
+      <span class="mono muted">${slot.start_seconds}–${slot.stop_seconds}s</span>
+    </div>`;
+  }).join("");
+  box.className = "";
+  box.innerHTML = `<div class="banner ok">可行：用 ${plan.makespan_seconds}s / 总时限 ${plan.limit_seconds}s，
+    同时振铃上限 ${plan.max_concurrent}</div>
+    <div class="plan-grid">${rows}</div>`;
+}
+
+document.getElementById("plan-btn").onclick = async () => {
+  try {
+    const resp = await fetch("/api/drills/plan", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(readForm()),
+    });
+    const data = await resp.json();
+    if (!resp.ok) {
+      const detail = data.detail;
+      const text = Array.isArray(detail)
+        ? detail.map((d) => d.msg).join("；")
+        : (detail && detail.reason) || JSON.stringify(detail);
+      showBanner("error", `参数错误：${text}`);
+      return;
+    }
+    if (data.feasible) {
+      showBanner("ok", "排程可行，可以开始拨打。");
+      renderPlan(data.plan);
+    } else {
+      showBanner("error", `无可行排程：${data.reason}`);
+      renderPlan(data.plan);
+    }
+  } catch (err) {
+    showBanner("error", String(err));
+  }
+};
+
+let currentDrill = null;
+let pollTimer = null;
+
+function stopPolling() {
+  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+}
+
+function renderSnapshot(snap) {
+  document.getElementById("drill-meta").textContent =
+    `${snap.drill_id} · ${snap.status} · 已过 ${snap.elapsed_seconds}s`;
+  const rows = snap.extensions.map((ext) => {
+    const state = ext.state === "in_call" ? "in_call" : ext.state;
+    const plan = `${ext.planned_start_seconds}–${ext.planned_stop_seconds}s`;
+    const behavior = (behaviors.find(([v]) => v === ext.behavior) || [ext.behavior])[1];
+    const ring = ext.ring_seconds_observed == null ? "—" : `${ext.ring_seconds_observed}s`;
+    return `<tr>
+      <td class="mono">${ext.extension}</td>
+      <td class="mono muted">${plan}</td>
+      <td>${behavior}${ext.answer_after_seconds != null ? ` · ${ext.answer_after_seconds}s` : ""}</td>
+      <td><span class="pill ${state}">${state}</span> <span class="muted">${ext.leg_state}</span></td>
+      <td class="mono">${ring}</td>
+      <td>${ext.still_in_call ? '<span class="pill in_call">是</span>' : '<span class="muted">否</span>'}</td>
+    </tr>`;
+  }).join("");
+  document.getElementById("phone-rows").innerHTML = rows;
+
+  const sig = snap.signaling.map((entry) => {
+    const arrow = entry.direction === "sent" ? "→ 发" : "← 收";
+    const cls = entry.direction === "sent" ? "dir-sent" : "dir-received";
+    return `<div class="sig-line"><span class="muted">${entry.at_seconds.toFixed(3)}s</span>
+      <span class="${cls}">${arrow}</span>
+      <span class="pill">${entry.extension ?? "-"}</span>
+      ${escapeHtml(entry.start_line)}</div>`;
+  }).join("");
+  const box = document.getElementById("signaling");
+  box.className = "signaling";
+  box.innerHTML = sig || '<span class="muted">尚未开始</span>';
+  document.getElementById("sig-count").textContent = `(${snap.signaling.length} 条)`;
+
+  const hangupBtn = document.getElementById("hangup-btn");
+  hangupBtn.disabled = !(snap.status === "connected" && snap.connected_extension);
+
+  if (["connected", "no_answer", "ended"].includes(snap.status)) {
+    stopPolling();
+    if (snap.status === "no_answer") {
+      showBanner("info", "全部振铃时段结束，无人接听。");
+    } else if (snap.status === "connected") {
+      showBanner("ok", `分机 ${snap.connected_extension} 已接听，其余分支已停拨/取消。可点击“挂断”发 BYE。`);
+    }
+    document.getElementById("start-btn").disabled = false;
+  }
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
+
+async function poll() {
+  if (!currentDrill) return;
+  try {
+    const resp = await fetch(`/api/drills/${currentDrill}`);
+    if (!resp.ok) return;
+    renderSnapshot(await resp.json());
+  } catch (err) { /* keep polling */ }
+}
+
+document.getElementById("start-btn").onclick = async () => {
+  document.getElementById("start-btn").disabled = true;
+  try {
+    const resp = await fetch("/api/drills", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(readForm()),
+    });
+    const data = await resp.json();
+    if (!resp.ok) {
+      const detail = data.detail;
+      const text = Array.isArray(detail)
+        ? detail.map((d) => d.msg).join("；")
+        : (detail && detail.reason) || JSON.stringify(detail);
+      showBanner("error", `未拨打：${text}`);
+      renderPlan(typeof detail === "object" && !Array.isArray(detail) ? detail : null);
+      document.getElementById("start-btn").disabled = false;
+      return;
+    }
+    currentDrill = data.drill_id;
+    showBanner("info", `已开始，drill ${data.drill_id}，正在按排程拨号…`);
+    renderPlan(data.plan);
+    stopPolling();
+    pollTimer = setInterval(poll, 400);
+    poll();
+  } catch (err) {
+    showBanner("error", String(err));
+    document.getElementById("start-btn").disabled = false;
+  }
+};
+
+document.getElementById("hangup-btn").onclick = async () => {
+  if (!currentDrill) return;
+  const resp = await fetch(`/api/drills/${currentDrill}/hangup`, {method: "POST"});
+  if (resp.ok) renderSnapshot(await resp.json());
+};
+</script>
+</body>
+</html>
